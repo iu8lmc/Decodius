@@ -26,6 +26,7 @@ DecodiumConfig loadDecodiumConfig()
             const QString k = l.left(eq).trimmed().toLower();
             const QString v = l.mid(eq + 1).trimmed();
             if (k == QLatin1String("host"))       { c.host = v; hasHost = true; }
+            else if (k == QLatin1String("web_host"))  { c.webHost = v; }
             else if (k == QLatin1String("web_port"))  { c.webPort = v.toInt(); hasWebPort = true; }
             else if (k == QLatin1String("web_token")) { c.webToken = v; hasWebToken = true; }
             else if (k == QLatin1String("cmd_port"))  { c.cmdPort = v.toInt(); hasCmdPort = true; }

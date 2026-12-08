@@ -8,9 +8,13 @@
 #include <QVariantList>
 #include <QVector>
 #include <QPair>
+#include <functional>
 #include <QRegularExpression>
 #include "OllamaClient.h"
 #include "WhisperStt.h"
+#include "DecisionModel.h"
+#include "Pilot.h"
+#include <QHash>
 
 class QNetworkAccessManager;
 
@@ -155,6 +159,9 @@ private:
     static QString phonetic(const QString& text);    // espande i nominativi in alfabeto fonetico NATO (solo per il TTS)
     QString m_voiceEngine = QStringLiteral("edge");  // motore voce attivo
     void selectBackend();   // sceglie il backend TTS attivo in base a m_voiceEngine
+    bool    m_localVoice = false;   // voce locale Kokoro o ZONOS (decodius_voce.txt)
+    bool    m_prefetch = false;     // la voce sa generare in anticipo la frase dopo (ZONOS)
+    void    prefetchNext();
 
     // HUD stazione live: polling periodico dello stato di Decodium 4.
     void onHudTick();
@@ -169,6 +176,9 @@ private:
     void checkBrain();              // verifica se un LLM è configurato/raggiungibile
     void pollBrain(int attempt);    // ritenta (~20s): Ollama puo' avviarsi lentamente
     void tryStartOllama();          // avvia Ollama se installato ma non risponde
+    // Cervello locale via provider (Spartacus): attende /health e, se serve, lo avvia.
+    void pollLocalBrain(const QString& healthUrl, const QString& script, int attempt);
+    bool    m_localBrain = false;
     // Vero se il modello primario (decodius_model.txt) è cloud OPPURE è locale ed è già
     // scaricato (presente nel corpo di /api/tags). Falso = locale ma NON scaricato:
     // così intercettiamo "Ollama attivo ma modello mancante" prima della prima chat.
@@ -209,12 +219,29 @@ private:
     void speakResult(const QString& text);              // pronuncia una risposta completa
     static QRegularExpression compileIntentPattern(const QString& pat, QVector<ISlot>& sl);
 
-    // ── Pilota automatico (Fase 3): tick periodico che fa "ragionare e agire" l'LLM
-    // sulla banda usando i suoi tool (decodium, dxcluster, memoria, comandi). ──
+    // ── Pilota automatico: tick periodico con regole fisse (vedi Pilot.h), senza LLM. ──
     void onAutoTick();              // un ciclo del pilota automatico
+    void pilotCall(const QJsonArray& decodes);
+    void pilotStop(const QString& why);
+    void announce(const QString& text);   // frase del pilota, senza interrompere una risposta
     QTimer  m_autoTimer;            // cadenza dei tick
     bool    m_autoPilot = false;    // modalità autonoma attiva
-    bool    m_inAutoTick = false;   // true mentre è in corso un tick (sopprime l'output se "SILENZIO")
+    bool    m_inAutoTick = false;   // true mentre è in corso un tick
+    Pilot::Cty m_cty;
+    QStringList m_pilotLogs;        // log ADIF con le stazioni già lavorate
+    QHash<QString, qint64> m_pilotCalled;   // nominativo -> quando l'ho chiamato
+    QString m_pilotDx;              // stazione in corso secondo Decodium
+    qint64  m_pilotDxSince = 0;
+    void loadPilotConfig();
+
+    // ── Modello di decisione (decodius_decision.txt) ──
+    void askBrain(const QString& text);                  // la frase va al cervello (LLM)
+    void onVoiceText(const QString& text);               // frase trascritta dal microfono
+    void handleVoiceText(const QString& text);
+    bool allowedByDecision(const QString& text, bool transmits, std::function<void()> go,
+                           std::function<void()> refused);
+    DecisionModel m_decision;
+    int m_actionTurn = 0;           // cambia a ogni richiesta o interruzione
 
     OllamaClient m_ollama;
     WhisperStt*  m_whisper = nullptr;   // riconoscimento vocale locale (STT)

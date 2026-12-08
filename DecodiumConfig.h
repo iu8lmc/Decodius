@@ -27,7 +27,8 @@ struct DecodiumConfig {
     QString cmdUser  = QStringLiteral("admin");
     QString cmdToken;                       // Bearer per /api/v1/commands (vuoto su loopback)
 
-    QString webBase() const { return QStringLiteral("http://%1:%2").arg(host).arg(webPort); }
+    QString webHost;                        // se diverso da host (web_host=, es. [::1])
+    QString webBase() const { return QStringLiteral("http://%1:%2").arg(webHost.isEmpty() ? host : webHost).arg(webPort); }
     QString cmdBase() const { return QStringLiteral("http://%1:%2").arg(host).arg(cmdPort); }
 };
 

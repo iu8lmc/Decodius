@@ -27,6 +27,8 @@ qt_add_executable(decodius
     WhisperStt.cpp
     DecodiumConfig.cpp
     Synapse.cpp
+    DecisionModel.cpp
+    Pilot.cpp
 )
 
 qt_add_qml_module(decodius

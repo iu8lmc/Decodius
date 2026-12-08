@@ -32,6 +32,14 @@ static const char* kSystemPrompt =
     "Niente elenchi o markdown quando parli: frasi brevi e naturali, una o due quando bastano. "
     "Tono pratico e cordiale. Se non sai qualcosa, dillo con onestà.";
 
+static QString normWords(const QString& s);
+static bool hasStopWord(const QString& norm);
+
+// Componenti AI scaricati da setup_ai.ps1 (cartella utente, scrivibile senza amministratore).
+static QString userAiDir() {
+    return QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) + QStringLiteral("/ai");
+}
+
 Assistant::Assistant(QObject* parent) : QObject(parent) {
     // Persona/competenza caricata da file (decodius_system.txt, esperto radioamatori),
     // così è aggiornabile senza ricompilare; fallback al prompt minimo integrato.
@@ -49,6 +57,9 @@ Assistant::Assistant(QObject* parent) : QObject(parent) {
         cf.close();
     }
     applySystemPrompt();   // invia il prompt a Ollama (col nominativo se presente)
+    m_ollama.setDecisionModel(&m_decision);
+    m_decision.start(decodiusConfigPath(QStringLiteral("decodius_decision.txt")));
+    loadPilotConfig();
     loadIntents();         // motore d'intenti: comandi comuni senza LLM (grammatica DSL)
 
     // Pilota automatico: timer dei tick periodici (parte solo quando attivato).
@@ -89,9 +100,6 @@ Assistant::Assistant(QObject* parent) : QObject(parent) {
 
     // Streaming: ogni token appena generato viene appeso e mostrato subito.
     connect(&m_ollama, &OllamaClient::tokenReceived, this, [this](const QString& chunk) {
-        // Durante un tick del pilota automatico non mostro/pronuncio nulla in streaming:
-        // decido a fine risposta (potrebbe essere "SILENZIO" da sopprimere).
-        if (m_inAutoTick) return;
         m_lastResponse += chunk;
         emit lastResponseChanged();
         if (m_state != Speaking) setState(Speaking);   // "RISPONDO" mentre scrive
@@ -103,27 +111,6 @@ Assistant::Assistant(QObject* parent) : QObject(parent) {
     });
 
     connect(&m_ollama, &OllamaClient::responseReady, this, [this](const QString& text) {
-        // Tick del pilota automatico: l'LLM ha già agito via tool. Ora il commento:
-        // se è "SILENZIO" non c'è nulla di rilevante -> non parlo e non sporco la chat.
-        if (m_inAutoTick) {
-            m_inAutoTick = false;
-            m_streaming = false;
-            const QString t = text.trimmed();
-            const QString up = QString(t).remove(QRegularExpression(QStringLiteral("[\\s.!…]+$"))).toUpper();
-            if (!t.isEmpty() && up != QStringLiteral("SILENZIO")) {
-                m_lastResponse = t;
-                emit lastResponseChanged();
-#ifdef HAVE_TTS
-                enqueueSentences(true);
-                speakNext();
-#else
-                endTurn();
-#endif
-            } else {
-                if (m_state != Idle) setState(Idle);   // niente da dire: resta in attesa
-            }
-            return;
-        }
         m_lastResponse = text;   // versione finale ripulita (trim)
         emit lastResponseChanged();
 #ifdef HAVE_TTS
@@ -158,7 +145,6 @@ Assistant::Assistant(QObject* parent) : QObject(parent) {
             if (lg.open(QIODevice::Append | QIODevice::Text))
                 lg.write((QDateTime::currentDateTime().toString(Qt::ISODate) + QStringLiteral("  ") + msg + '\n').toUtf8());
         }
-        if (m_inAutoTick) { m_inAutoTick = false; m_streaming = false; setState(Idle); return; }
         // Traduce l'errore grezzo (spesso inglese: "Internal Server Error", "model ...
         // not found", "Connection refused") in un messaggio chiaro e azionabile in
         // italiano, e fa comparire il wizard del cervello quando il guasto è proprio lì.
@@ -167,7 +153,12 @@ Assistant::Assistant(QObject* parent) : QObject(parent) {
         QString friendly;   // messaggio lungo mostrato in chat
         QString reason;     // motivo breve mostrato nell'intestazione del wizard
         bool brain = false;
-        if (low.contains("unauthorized") || low.contains("forbidden")
+        if (m_localBrain && (low.contains("refused") || low.contains("could not connect")
+                             || low.contains("service unavailable") || low.contains("forcibly closed"))) {
+            // Il wizard di Ollama qui non serve: Spartacus sta caricando o è spento.
+            friendly = QStringLiteral("Il cervello locale Spartacus non risponde. Se si sta ancora caricando "
+                                      "riprova fra un minuto, altrimenti riavvia Decodius.");
+        } else if (low.contains("unauthorized") || low.contains("forbidden")
                 || low.contains("401") || low.contains("403")
                 || low.contains("api key") || low.contains("invalid token")
                 || low.contains("payment") || low.contains("requires")
@@ -272,42 +263,7 @@ Assistant::Assistant(QObject* parent) : QObject(parent) {
         connect(m_whisper, &WhisperStt::recognized, this, [this](const QString& text) {
             // Ciclo audio STABILE (niente barge-in vocale: causava use-after-free in
             // Qt6Core tenendo il mic acceso durante il parlato). Interruzione: clic.
-            if (text.isEmpty()) { endTurn(); return; }
-
-            if (m_wakeWord) {
-                const QString low = text.toLower();
-                // Whisper puo' trascrivere "Decodius" in modi diversi: accetto il radicale "decod".
-                const int wpos = low.indexOf(QStringLiteral("decod"));
-                const bool hasWake = (wpos >= 0);
-                const qint64 now = QDateTime::currentMSecsSinceEpoch();
-                const bool awake = (now < m_awakeUntilMs);
-                if (!hasWake && !awake) { endTurn(); return; }   // niente wake-word: ignora e riascolta
-
-                // Estrae il comando dopo la wake-word (se presente all'inizio della frase).
-                QString cmd = text;
-                if (hasWake) {
-                    int cut = wpos;
-                    while (cut < cmd.size() && cmd[cut].isLetter()) ++cut;   // salta la parola
-                    cmd = cmd.mid(cut).trimmed();
-                    // toglie un'eventuale punteggiatura iniziale residua
-                    while (!cmd.isEmpty() && !cmd[0].isLetterOrNumber()) cmd = cmd.mid(1);
-                }
-                m_awakeUntilMs = now + 15000;   // resta "sveglio" 15 s per il follow-up naturale
-
-                if (cmd.isEmpty()) {            // solo "Decodius": rispondi e attendi il comando
-#ifdef HAVE_TTS
-                    m_streaming = false; ttsStop(); ttsSay(QStringLiteral("Dimmi pure."));
-#endif
-                    m_lastResponse = QStringLiteral("Dimmi pure.");
-                    emit lastResponseChanged();
-                    endTurn();
-                    return;
-                }
-                sendText(cmd);
-                return;
-            }
-
-            sendText(text);
+            onVoiceText(text);
         });
         // Appena il modello è pronto, in modalità always-on parte subito l'ascolto.
         connect(m_whisper, &WhisperStt::ready, this, [this]() {
@@ -340,13 +296,45 @@ Assistant::Assistant(QObject* parent) : QObject(parent) {
     if (!QFileInfo::exists(epy)) epy = QStringLiteral("/usr/bin/python3");
     if (!QFileInfo::exists(epy)) epy = QStringLiteral("python3");
 #endif
-    m_xtts = new XttsTts(epy,
-                         ebase + QStringLiteral("/edge_server.py"),
-                         QStringLiteral("it-IT-GiuseppeNeural"),
-                         QString(), 5069, this);
+    // Voce LOCALE opzionale (decodius_voce.txt = "zonos" o "kokoro"), solo CPU: nessun testo
+    // esce dal PC. Finché carica parla Piper, anche lui locale.
+    //   zonos  = ZONOS3 Mini, voce Lorenzo (zonos3/zonos_server.py + zonos3-server.exe)
+    //   kokoro = Kokoro im_nicola
+    const QString kpy  = appDir + QStringLiteral("/ttsenv/Scripts/pythonw.exe");
+    const QString ksrv = appDir + QStringLiteral("/kokoro/kokoro_server.py");
+    // ZONOS: accanto all'app, oppure nella cartella utente riempita da setup_ai.ps1.
+    QString zdir = appDir + QStringLiteral("/zonos3");
+    if (!QFileInfo::exists(zdir + QStringLiteral("/zonos3-server.exe"))) zdir = userAiDir() + QStringLiteral("/zonos3");
+    const QString zsrv = zdir + QStringLiteral("/zonos_server.py");
+    QString zpy = kpy;   // il ponte usa solo la libreria standard: basta il Python dell'installer
+    if (!QFileInfo::exists(zpy)) zpy = appDir + QStringLiteral("/pyedge/pythonw.exe");
+    QString voce;
+    QFile vf(decodiusConfigPath(QStringLiteral("decodius_voce.txt")));
+    if (vf.open(QIODevice::ReadOnly | QIODevice::Text))
+        voce = QString::fromUtf8(vf.readAll()).remove(QChar(0xFEFF)).trimmed().toLower();
+    const bool zonos = voce == QLatin1String("zonos") && QFileInfo::exists(zpy) && QFileInfo::exists(zsrv)
+        && QFileInfo::exists(zdir + QStringLiteral("/zonos3-server.exe"));
+    const bool kokoro = voce == QLatin1String("kokoro") && QFileInfo::exists(kpy) && QFileInfo::exists(ksrv);
+    m_localVoice = zonos || kokoro;
+    m_prefetch = zonos;
+    if (zonos) {
+        m_voice = QStringLiteral("lorenzo");
+        m_xtts = new XttsTts(zpy, zsrv, QStringLiteral("Lorenzo"), QString(), 5072, this);
+    } else if (kokoro) {
+        m_voice = QStringLiteral("nicola");
+        m_xtts = new XttsTts(kpy, ksrv, QStringLiteral("im_nicola"), QString(), 5070, this);
+    } else {
+        m_xtts = new XttsTts(epy, ebase + QStringLiteral("/edge_server.py"),
+                             QStringLiteral("it-IT-GiuseppeNeural"), QString(), 5069, this);
+    }
     if (m_xtts->isAvailable()) {
         connect(m_xtts, &XttsTts::finished, this, [this]() { speakNext(); });
         connect(m_xtts, &XttsTts::ready, this, [this]() { m_xttsReady = true; });
+        // Voce locale pronta: passo subito a lei, altrimenti le frasi dette senza passare dal
+        // modello ("Dimmi pure", comandi diretti) restano sulla voce Piper.
+        connect(m_xtts, &XttsTts::ready, this, [this]() {
+            if (m_localVoice && !ttsBusy()) selectBackend();
+        });
         m_xtts->start();
     }
 
@@ -418,8 +406,8 @@ void Assistant::selectBackend() {
         m_useClone = true;
     else if (m_voiceEngine == QStringLiteral("piper") && m_piper && m_piper->isAvailable())
         m_usePiper = true;
-    else if (m_xtts && m_xtts->isAvailable())
-        m_useXtts = true;                                   // edge (default)
+    else if (m_xtts && m_xtts->isAvailable() && (!m_localVoice || m_xtts->isReady()))
+        m_useXtts = true;                                   // edge (default) o Kokoro locale
     else if (m_piper && m_piper->isAvailable())
         m_usePiper = true;                                  // fallback
     // altrimenti resta QTextToSpeech
@@ -450,6 +438,12 @@ QString Assistant::detectLang(const QString& text) {
 void Assistant::setVoice(const QString& v) {
     const QString nv = v.trimmed().toLower();
     if (nv.isEmpty() || nv == m_voice) return;
+    if (m_localVoice) {          // le altre voci sono del servizio Microsoft
+#ifdef HAVE_TTS
+        ttsStop(); ttsSay(QStringLiteral("La voce locale è una sola."));
+#endif
+        return;
+    }
     m_voice = nv;
     emit voiceChanged();
 #ifdef HAVE_TTS
@@ -607,13 +601,59 @@ void Assistant::fetchRoster() {
 
 // Verifica se un "cervello" è pronto: provider cloud configurato oppure Ollama attivo.
 void Assistant::checkBrain() {
-    if (QFileInfo::exists(decodiusConfigPath(QStringLiteral("decodius_provider.txt")))) {
+    QFile pf(decodiusConfigPath(QStringLiteral("decodius_provider.txt")));
+    if (pf.exists()) {
+        QString base, script;
+        if (pf.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            QString cont = QString::fromUtf8(pf.readAll());
+            if (cont.startsWith(QChar(0xFEFF))) cont.remove(0, 1);
+            for (const QString& raw : cont.split('\n')) {
+                const QString l = raw.trimmed();
+                if (l.startsWith(QLatin1String("base_url="))) base = l.mid(9).trimmed();
+                else if (l.startsWith(QLatin1String("avvia="))) script = l.mid(6).trimmed();
+            }
+        }
+        QUrl url(base);
+        if (url.host() == QLatin1String("127.0.0.1") || url.host() == QLatin1String("localhost")) {
+            m_localBrain = true;
+            m_needsBrainSetup = false;
+            url.setPath(QStringLiteral("/health"));
+            pollLocalBrain(url.toString(), script, 0);
+            return;
+        }
         m_needsBrainSetup = false;
         m_brainStatus = QStringLiteral("Provider cloud configurato.");
         emit brainChanged();
         return;
     }
     pollBrain(0);   // Ollama puo' avviarsi lentamente a freddo: ritenta invece di mostrare subito il wizard
+}
+
+// Spartacus impiega circa un minuto a caricare: lo avvio una volta sola se non risponde
+// (script indicato da "avvia=" in decodius_provider.txt) e attendo fino a ~3 minuti.
+void Assistant::pollLocalBrain(const QString& healthUrl, const QString& script, int attempt) {
+    QNetworkReply* r = m_hudNet->get(QNetworkRequest{QUrl(healthUrl)});
+    QTimer::singleShot(2500, r, [r]() { if (r->isRunning()) r->abort(); });
+    connect(r, &QNetworkReply::finished, this, [this, r, healthUrl, script, attempt]() {
+        const bool ok = r->error() == QNetworkReply::NoError;
+        r->deleteLater();
+        if (ok) {
+            m_brainStatus = QStringLiteral("Cervello locale attivo.");
+            emit brainChanged();
+            return;
+        }
+        if (attempt == 0 && QFileInfo::exists(script))
+            QProcess::startDetached(QStringLiteral("powershell.exe"),
+                {QStringLiteral("-NoProfile"), QStringLiteral("-ExecutionPolicy"), QStringLiteral("Bypass"),
+                 QStringLiteral("-WindowStyle"), QStringLiteral("Minimized"), QStringLiteral("-File"), script});
+        m_brainStatus = attempt < 90 ? QStringLiteral("Avvio del cervello locale…")
+                                     : QStringLiteral("Il cervello locale non risponde.");
+        emit brainChanged();
+        if (attempt < 90)
+            QTimer::singleShot(2000, this, [this, healthUrl, script, attempt]() {
+                pollLocalBrain(healthUrl, script, attempt + 1);
+            });
+    });
 }
 
 // Verifica Ollama con piu' tentativi (~20s): copre l'avvio lento al boot ed evita il
@@ -1090,11 +1130,22 @@ void Assistant::enqueueSentences(bool flushRemainder) {
     }
 }
 
+// Mentre legge un blocco, il successivo viene già generato: niente pause tra le frasi.
+void Assistant::prefetchNext() {
+#ifdef HAVE_TTS
+    if (!m_prefetch || !m_useXtts || m_ttsQueue.isEmpty()) return;
+    const QString text = m_ttsQueue.first();
+    const QString lang = detectLang(text);
+    m_xtts->prefetch(phonetic(text), lang == QStringLiteral("it") ? QString() : lang);
+#endif
+}
+
 void Assistant::speakNext() {
     // Non interrompere un blocco in corso.
-    if (ttsBusy()) return;
+    if (ttsBusy()) { prefetchNext(); return; }
     if (!m_ttsQueue.isEmpty()) {
         ttsSay(m_ttsQueue.takeFirst());
+        prefetchNext();
         return;
     }
     // Coda vuota: se lo stream è finito, l'assistente ha smesso di parlare.
@@ -1280,12 +1331,25 @@ bool Assistant::tryIntent(const QString& text) {
             for (const auto& kv : rule.args) args.insert(kv.first, subst(kv.second));
             setState(Thinking);
             const QString sayT = rule.say;
-            m_ollama.execTool(rule.tool, args, [this, sayT, sv](const QString& result) {
-                QString out = sayT;
-                for (auto it = sv.cbegin(); it != sv.cend(); ++it) out.replace('{' + it.key() + '}', it.value());
-                out.replace(QStringLiteral("{risultato}"), result.trimmed());
-                speakResult(out);
-            });
+            const QString tool = rule.tool;
+            auto go = [this, tool, args, sayT, sv]() {
+                m_ollama.execTool(tool, args, [this, tool, sayT, sv](const QString& result) {
+                    QString out = sayT;
+                    for (auto it = sv.cbegin(); it != sv.cend(); ++it) out.replace('{' + it.key() + '}', it.value());
+                    out.replace(QStringLiteral("{risultato}"), result.trimmed());
+                    // Un comando radio non riuscito va detto, non confermato.
+                    if (tool == QLatin1String("decodium_comando") && !result.startsWith(QStringLiteral("ESEGUITO")))
+                        out = result;
+                    speakResult(out);
+                });
+            };
+            const bool acts = tool == QLatin1String("decodium_comando") || tool == QLatin1String("log_qso");
+            // "non chiamare X" o "come si passa in FT8?" corrispondono alla grammatica ma non sono
+            // ordini: in quel caso la frase va al cervello.
+            if (acts && !DecisionModel::isStopAction(tool, args)
+                && allowedByDecision(t, DecisionModel::isTransmitAction(tool, args), go, [this, t]() { askBrain(t); }))
+                return true;
+            go();
             return true;
         }
     }
@@ -1306,6 +1370,7 @@ void Assistant::sendText(const QString& text) {
     QString t = text.trimmed();
     const bool hasImg = !m_pendingImageB64.isEmpty();
     if (t.isEmpty() && !hasImg) return;
+    ++m_actionTurn;
 
     // Comando diretto: attiva/ferma il pilota automatico (modalità autonoma).
     const QString low = t.toLower();
@@ -1314,6 +1379,9 @@ void Assistant::sendText(const QString& text) {
         const bool off = low.contains(QStringLiteral("ferma")) || low.contains(QStringLiteral("disattiva"))
                        || low.contains(QStringLiteral("spegni")) || low.contains(QStringLiteral("stop"))
                        || low.contains(QStringLiteral("basta")) || low.contains(QStringLiteral("disabilita"));
+        if (!off && allowedByDecision(t, true, [this]() { setAutoPilot(true); endTurn(); },
+                                      [this, t]() { askBrain(t); }))
+            return;
         setAutoPilot(!off);
         return;
     }
@@ -1350,10 +1418,18 @@ void Assistant::sendText(const QString& text) {
         setWakeWord(!off);
         return;
     }
+#ifdef HAVE_TTS
+    if (m_localVoice && !ttsBusy()) selectBackend();   // anche i comandi diretti con Kokoro
+#endif
     // ── MOTORE D'INTENTI: comandi/azioni comuni eseguiti SENZA LLM (zero token, gira su Pi).
     // Se la grammatica gestisce la frase, agiamo e usciamo; altrimenti passa al cervello.
     if (!hasImg && tryIntent(t)) return;
-    if (t.isEmpty()) t = QStringLiteral("Descrivi questa immagine.");  // query solo-immagine
+    askBrain(t);
+}
+
+void Assistant::askBrain(const QString& text) {
+    const bool hasImg = !m_pendingImageB64.isEmpty();
+    const QString t = text.isEmpty() ? QStringLiteral("Descrivi questa immagine.") : text;  // query solo-immagine
     // Se Decodius sta già elaborando o parlando, annullo PRIMA in modo silenzioso
     // (niente errore spurio): così una nuova istruzione interrompe e prende il posto.
     m_ollama.cancel();
@@ -1396,6 +1472,7 @@ void Assistant::clearImage() {
 
 void Assistant::interrupt() {
     // Barge-in: l'utente vuole intervenire mentre Decodius parla o elabora.
+    ++m_actionTurn;
     m_ollama.cancel();                 // ferma la generazione in corso (silenzioso)
 #ifdef HAVE_TTS
     m_streaming = false;
@@ -1491,7 +1568,7 @@ void Assistant::setAutoPilot(bool on) {
     emit autoPilotChanged();
     if (on) {
         m_autoTimer.start();
-        m_lastResponse = QStringLiteral("Pilota automatico attivato: seguo la banda e opero in autonomia. Dimmi 'ferma il pilota automatico' per fermarmi.");
+        m_lastResponse = QStringLiteral("Pilota automatico attivato: chiamo solo stazioni mai lavorate, prima i paesi nuovi. Dimmi 'ferma il pilota automatico' per fermarmi.");
         emit lastResponseChanged();
 #ifdef HAVE_TTS
         m_streaming = false; ttsStop(); ttsSay(m_lastResponse);
@@ -1508,26 +1585,97 @@ void Assistant::setAutoPilot(bool on) {
     }
 }
 
-// Un ciclo del pilota automatico: fa "ragionare e agire" l'LLM sulla banda usando i
-// suoi strumenti (decodium, dxcluster, propagazione, memoria, decodium_comando).
+// Log con le stazioni già lavorate: quello di Decodium, quello di Decodius e quelli elencati
+// in decodius_pilota.txt (righe log=percorso, cty=percorso).
+void Assistant::loadPilotConfig() {
+    QString cty = QCoreApplication::applicationDirPath() + QStringLiteral("/cty.dat");
+    if (!QFileInfo::exists(cty)) cty = userAiDir() + QStringLiteral("/cty.dat");
+    m_pilotLogs = {
+        QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
+            + QStringLiteral("/Decodium/Decodium/decodium_log.adi"),
+        QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation) + QStringLiteral("/decodius_log.adi")};
+    QFile f(decodiusConfigPath(QStringLiteral("decodius_pilota.txt")));
+    if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        const QStringList lines = QString::fromUtf8(f.readAll()).remove(QChar(0xFEFF)).split('\n');
+        for (const QString& raw : lines) {
+            const QString l = raw.trimmed();
+            if (l.startsWith(QLatin1String("log="))) m_pilotLogs << l.mid(4).trimmed();
+            else if (l.startsWith(QLatin1String("cty="))) cty = l.mid(4).trimmed();
+        }
+    }
+    m_cty.load(cty);
+}
+
+void Assistant::announce(const QString& text) {
+    m_lastResponse = text;
+    emit lastResponseChanged();
+#ifdef HAVE_TTS
+    if (!ttsBusy() && !m_streaming) { selectBackend(); ttsSay(text); }
+#endif
+}
+
+void Assistant::pilotStop(const QString& why) {
+    m_inAutoTick = false;
+    m_autoTimer.stop();
+    m_autoPilot = false;
+    emit autoPilotChanged();
+    announce(QStringLiteral("Fermo il pilota automatico: ") + why);
+}
+
+// Un ciclo del pilota: legge Decodium e, se la stazione è libera, chiama secondo le regole.
 void Assistant::onAutoTick() {
-    if (!m_autoPilot) return;
-    if (m_inAutoTick || m_streaming || m_state == Thinking) return;   // non sovrapporre
+    if (!m_autoPilot || m_inAutoTick || m_state == Thinking) return;
+    const DecodiumConfig cfg = loadDecodiumConfig();
+    auto get = [this, cfg](const QString& what, std::function<void(QJsonObject)> done) {
+        QNetworkReply* r = m_hudNet->get(QNetworkRequest(QUrl(cfg.webBase() + QStringLiteral("/api/")
+                                         + what + QStringLiteral("?token=") + cfg.webToken)));
+        QTimer::singleShot(5000, r, [r]() { if (r->isRunning()) r->abort(); });
+        connect(r, &QNetworkReply::finished, this, [r, done]() {
+            r->deleteLater();
+            done(r->error() == QNetworkReply::NoError ? QJsonDocument::fromJson(r->readAll()).object()
+                                                      : QJsonObject());
+        });
+    };
     m_inAutoTick = true;
-    m_streaming  = true;
-    setState(Thinking);
-    static const QString tick = QStringLiteral(
-        "[PILOTA AUTOMATICO] Sei in modalita' autonoma sulla stazione. "
-        "1) Usa lo strumento decodium per leggere lo stato e i decode correnti. "
-        "Se sei gia' in trasmissione o in QSO, non avviare nuove chiamate. "
-        "2) Se una stazione DX interessante o un obiettivo di Martino (vedi memoria) sta "
-        "chiamando CQ e non sei occupato, chiamala subito con decodium_comando 'rispondi' "
-        "(call e grid). Puoi usare dxcluster/propagazione per valutare. "
-        "3) Quando completi o annoti un QSO usa log_qso e memorizza i fatti utili con memoria. "
-        "Poi commenta a voce in UNA frase breve SOLO le novita' rilevanti (DX chiamato, "
-        "apertura di banda, QSO fatto). Se non c'e' nulla di nuovo o rilevante, rispondi "
-        "ESATTAMENTE con la sola parola: SILENZIO");
-    m_ollama.ask(tick);
+    get(QStringLiteral("state"), [this, get](const QJsonObject& st) {
+        if (!m_autoPilot) { m_inAutoTick = false; return; }
+        // Senza "mode" e "transmitting" sta rispondendo qualcos'altro, non Decodium.
+        if (!st.contains("mode") || !st.contains("transmitting")) { pilotStop(QStringLiteral("non riesco a leggere Decodium.")); return; }
+        if (st.value("transmitting").toBool()) { m_inAutoTick = false; return; }
+        const QString dx = Pilot::baseCall(st.value("dxCall").toString());
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (dx != m_pilotDx) { m_pilotDx = dx; m_pilotDxSince = now; }
+        // QSO in corso: aspetto che finisca (finisce a log) o 3 minuti senza esito.
+        if (!dx.isEmpty() && now - m_pilotDxSince < 180000
+            && !Pilot::readLogs(m_pilotLogs, m_cty).calls.contains(dx)) { m_inAutoTick = false; return; }
+        get(QStringLiteral("decodes"), [this](const QJsonObject& o) {
+            if (m_autoPilot) pilotCall(o.value("decodes").toArray());
+            else m_inAutoTick = false;
+        });
+    });
+}
+
+void Assistant::pilotCall(const QJsonArray& decodes) {
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    QSet<QString> skip;   // chi non ha risposto non va richiamato per 10 minuti
+    for (auto it = m_pilotCalled.cbegin(); it != m_pilotCalled.cend(); ++it)
+        if (now - it.value() < 600000) skip.insert(it.key());
+    const Pilot::Worked worked = Pilot::readLogs(m_pilotLogs, m_cty);
+    // Senza log o senza cty.dat le regole non valgono: meglio non trasmettere.
+    if (worked.calls.isEmpty() || worked.entities.isEmpty()) {
+        pilotStop(QStringLiteral("non trovo il log o l'elenco dei paesi (cty.dat, vedi setup_ai)."));
+        return;
+    }
+    const Pilot::Choice c = Pilot::choose(decodes, worked, m_cty, skip, QDateTime::currentDateTimeUtc().time());
+    if (!c.valid()) { m_inAutoTick = false; return; }
+    m_pilotCalled.insert(Pilot::baseCall(c.call), now);
+    const QJsonObject args{{"comando", "rispondi"}, {"call", c.call}, {"grid", c.grid}};
+    m_ollama.execTool(QStringLiteral("decodium_comando"), args, [this, c](const QString& result) {
+        m_inAutoTick = false;
+        if (!result.startsWith(QStringLiteral("ESEGUITO"))) { pilotStop(result); return; }
+        announce(QStringLiteral("Chiamo %1, %2%3, %4 dB.").arg(c.call, c.entity,
+                 c.newEntity ? QStringLiteral(", paese nuovo") : QString()).arg(c.snr));
+    });
 }
 
 // Attiva/disattiva la modalità a mani libere con wake-word "Decodius".
@@ -1595,6 +1743,80 @@ bool Assistant::isLikelyEcho(const QString& text) const {
         if (w.size() >= 3 && !spoken.contains(w)) ++fresh;
     // Serve un blocco di parole davvero NUOVE per considerarlo barge-in (anti falsi positivi).
     return fresh < 5;
+}
+
+// Frase dal microfono. Col modello di decisione e l'ascolto continuo, le frasi non rivolte a
+// Decodius vengono scartate. Passano sempre: chi lo chiama per nome, le parole di stop e il
+// "sì" a una domanda appena fatta.
+void Assistant::onVoiceText(const QString& text) {
+    if (text.isEmpty()) { endTurn(); return; }
+    const bool named = text.contains(QStringLiteral("decod"), Qt::CaseInsensitive);
+    const bool asleep = m_wakeWord && !named && QDateTime::currentMSecsSinceEpoch() >= m_awakeUntilMs;
+    const bool answering = DecisionModel::isShortYes(text) && m_lastResponse.trimmed().endsWith('?');
+    if (asleep || named || answering || !m_alwaysListen || !m_decision.isReady() || hasStopWord(normWords(text))) {
+        handleVoiceText(text);
+        return;
+    }
+    setState(Thinking);   // il watchdog non deve riaprire il microfono mentre decido
+    const int turn = m_actionTurn;
+    m_decision.addressed(text, [this, turn, text](bool forMe) {
+        if (turn != m_actionTurn) return;   // nel frattempo è arrivata un'altra richiesta
+        setState(Idle);                     // i comandi diretti non cambiano stato da soli
+        if (forMe) handleVoiceText(text);
+        else endTurn();
+    });
+}
+
+void Assistant::handleVoiceText(const QString& text) {
+    if (m_wakeWord) {
+        const QString low = text.toLower();
+        // Whisper puo' trascrivere "Decodius" in modi diversi: accetto il radicale "decod".
+        const int wpos = low.indexOf(QStringLiteral("decod"));
+        const bool hasWake = (wpos >= 0);
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        const bool awake = (now < m_awakeUntilMs);
+        if (!hasWake && !awake) { endTurn(); return; }   // niente wake-word: ignora e riascolta
+
+        // Estrae il comando dopo la wake-word (se presente all'inizio della frase).
+        QString cmd = text;
+        if (hasWake) {
+            int cut = wpos;
+            while (cut < cmd.size() && cmd[cut].isLetter()) ++cut;   // salta la parola
+            cmd = cmd.mid(cut).trimmed();
+            // toglie un'eventuale punteggiatura iniziale residua
+            while (!cmd.isEmpty() && !cmd[0].isLetterOrNumber()) cmd = cmd.mid(1);
+        }
+        m_awakeUntilMs = now + 15000;   // resta "sveglio" 15 s per il follow-up naturale
+
+        if (cmd.isEmpty()) {            // solo "Decodius": rispondi e attendi il comando
+#ifdef HAVE_TTS
+            m_streaming = false; ttsStop(); ttsSay(QStringLiteral("Dimmi pure."));
+#endif
+            m_lastResponse = QStringLiteral("Dimmi pure.");
+            emit lastResponseChanged();
+            endTurn();
+            return;
+        }
+        sendText(cmd);
+        return;
+    }
+    sendText(text);
+}
+
+// Esegue `go` solo se il modello di decisione riconosce un ordine; se la frase non è un ordine
+// chiama `refused`. Ritorna false se il modello non è configurato (comportamento di prima).
+bool Assistant::allowedByDecision(const QString& text, bool transmits, std::function<void()> go,
+                                  std::function<void()> refused) {
+    if (!m_decision.isConfigured()) return false;
+    setState(Thinking);
+    const int turn = m_actionTurn;
+    m_decision.authorize(text, m_lastResponse, transmits, [this, turn, go, refused](DecisionModel::Verdict v) {
+        if (turn != m_actionTurn) return;   // interrotto o nuova richiesta: non agire
+        if (v == DecisionModel::Verdict::Allowed) go();
+        else if (v == DecisionModel::Verdict::Denied) refused();
+        else speakResult(QStringLiteral("Il controllo di sicurezza non è pronto, non eseguo. Riprova fra poco."));
+    });
+    return true;
 }
 
 // Instrada il testo riconosciuto: durante una risposta filtra l'eco e gestisce il barge-in.

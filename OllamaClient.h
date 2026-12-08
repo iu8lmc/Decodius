@@ -11,6 +11,7 @@
 
 class QNetworkReply;
 class QProcess;
+class DecisionModel;
 
 // Percorso di un file di config Decodius (es. "decodius_model.txt"). Preferisce la copia
 // UTENTE scrivibile (%APPDATA%/Decodius/Decodius/…), così "Configura cervello" e i salvataggi
@@ -24,6 +25,7 @@ public:
     explicit OllamaClient(QObject* parent = nullptr);
 
     void setModel(const QString& m) { m_model = m; }
+    void setDecisionModel(DecisionModel* d) { m_decision = d; }
     void setTimeout(int ms) { m_timeoutMs = ms; }
     void setSystemPrompt(const QString& s);
     // Immagine (base64) da allegare al PROSSIMO messaggio utente (vision).
@@ -61,6 +63,7 @@ private:
     // Esecuzione dei tool richiesti dal modello (sincroni e asincroni).
     void handleToolCalls();             // registra l'assistant msg e avvia l'esecuzione
     void processNextToolCall();         // esegue un tool per volta, poi rilancia
+    void runToolCall(const QString& name, const QJsonObject& args, std::function<void(QString)> done);
     void runWebSearch(const QJsonObject& args, std::function<void(QString)> done);
     void runPropagazione(std::function<void(QString)> done);
     void runDxCluster(const QJsonObject& args, std::function<void(QString)> done); // spot DX live (dxwatch)
@@ -108,11 +111,16 @@ private:
     // Backend OpenAI-compatibile (NVIDIA NIM/OpenRouter/DeepSeek/Gemini) invece di Ollama.
     bool    m_openai = false;        // true = usa /chat/completions con Bearer + SSE
     QString m_apiKey;               // chiave del provider (Authorization: Bearer)
+    bool    m_local  = false;       // provider su questo PC (Spartacus): prefisso stabile, niente ragionamento
     int     m_timeoutMs = 120000;   // 2 min senza alcun token -> abort
     QJsonArray m_history;
     QJsonArray m_tools;             // strumenti esposti al modello (es. scan_folder)
     QJsonArray m_turnTools;         // sottoinsieme di m_tools pertinente al turno (lazy-loading)
     QString    m_pendingImage;      // base64 immagine per il prossimo messaggio (vision)
+    DecisionModel* m_decision = nullptr;   // controllo delle azioni (radio, log)
+    QString    m_userText;          // frase dell'utente di questo turno
+    QString    m_prevReply;         // risposta precedente (per le conferme "sì, fallo")
+    int        m_turn = 0;          // cambia a ogni nuova domanda o interruzione
 
     // HamQTH (lookup mondiale): credenziali da file appDir/decodius_hamqth.txt
     // (riga1 user, riga2 password); sessione riusata finché valida.

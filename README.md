@@ -120,6 +120,11 @@ Dettagli completi in `LEGGIMI-Decodium.txt`.
 
 ---
 
+## AI locali (facoltative)
+
+Voce italiana ZONOS3, un modello di decisione che controlla i comandi radio e, per chi ha la scheda adatta,
+il cervello Spartacus: vedi [docs/AI.md](docs/AI.md).
+
 ## Installer
 
 Lo script Inno Setup `decodius.iss` produce un installer pubblico con runtime Qt,

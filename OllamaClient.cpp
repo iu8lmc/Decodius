@@ -1,5 +1,6 @@
 // OllamaClient.cpp
 #include "OllamaClient.h"
+#include "DecisionModel.h"
 #include "DecodiumConfig.h"
 #include "Synapse.h"   // recupero associativo della memoria ("sinapsi") + codec ham
 #include <QNetworkRequest>
@@ -599,6 +600,8 @@ OllamaClient::OllamaClient(QObject* parent) : QObject(parent) {
             m_host   = base;
             m_apiKey = key;
             if (!mdl.isEmpty()) m_model = mdl;
+            const QString h = QUrl(base).host();
+            m_local = h == QLatin1String("127.0.0.1") || h == QLatin1String("localhost");
         }
     }
 
@@ -984,12 +987,20 @@ void OllamaClient::abortCurrent() {
 void OllamaClient::cancel() {
     // Interruzione esplicita dell'utente (barge-in): abortisce senza emettere errore.
     m_userCancelled = true;
+    ++m_turn;
     abortCurrent();
 }
 
 void OllamaClient::ask(const QString& userText) {
     abortCurrent();         // una sola richiesta alla volta
     m_toolRounds = 0;
+    ++m_turn;
+    m_userText = userText;
+    m_prevReply.clear();
+    for (int i = m_history.size() - 1; i >= 0 && m_prevReply.isEmpty(); --i) {
+        const QJsonObject o = m_history.at(i).toObject();
+        if (o.value("role").toString() == QLatin1String("assistant")) m_prevReply = o.value("content").toString();
+    }
     m_turnTools = toolsForTurn(userText);   // lazy-loading: tool pertinenti a questo turno
     // Cap della history (PC modesti): tieni system + ultimi turni, ripartendo da un messaggio
     // utente (così non restano messaggi-tool "orfani" che confonderebbero il modello/il cloud).
@@ -1028,8 +1039,6 @@ void OllamaClient::ask(const QString& userText) {
 // esterni (MCP) sono sempre inclusi; col [PILOTA AUTOMATICO] si invia tutto.
 QJsonArray OllamaClient::toolsForTurn(const QString& userText) {
     const QString t = userText.toLower();
-    if (t.contains(QLatin1String("[pilota automatico]"))) return m_tools;
-
     QSet<QString> want{QStringLiteral("ham_kb"), QStringLiteral("memoria"),
                        QStringLiteral("ora_utc"), QStringLiteral("callsign")};
     auto has = [&t](std::initializer_list<const char*> ks) {
@@ -1092,7 +1101,9 @@ void OllamaClient::sendRequest() {
     };
     QNetworkRequest req;
     QJsonObject body;
-    const QJsonArray& tools = m_turnTools.isEmpty() ? m_tools : m_turnTools;  // lazy-loading
+    // Lazy-loading, tranne che col cervello locale: lì conviene mandare SEMPRE gli stessi
+    // strumenti, perché se il prefisso cambia il motore rilegge tutto il prompt (~4 s).
+    const QJsonArray& tools = (m_local || m_turnTools.isEmpty()) ? m_tools : m_turnTools;
     if (m_openai) {
         // Provider OpenAI-compatibile (NVIDIA NIM, ecc.): /chat/completions + Bearer + SSE.
         body = QJsonObject{
@@ -1104,7 +1115,9 @@ void OllamaClient::sendRequest() {
             {"top_p", 0.9},
             {"max_tokens", 1024}
         };
-        req = QNetworkRequest{QUrl(m_host + QStringLiteral("/chat/completions"))};
+        if (m_local)   // niente ragionamento nascosto: risposta a voce più rapida
+            body["chat_template_kwargs"] = QJsonObject{{"enable_thinking", false}};
+        req =QNetworkRequest{QUrl(m_host + QStringLiteral("/chat/completions"))};
         req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
         req.setRawHeader("Authorization", QByteArray("Bearer ") + m_apiKey.toUtf8());
         req.setRawHeader("Accept", "text/event-stream");
@@ -1342,6 +1355,41 @@ void OllamaClient::processNextToolCall() {
         processNextToolCall();
     };
 
+    // Azioni sulla radio e sul log: col modello di decisione serve un ordine dell'utente.
+    // Fermare la trasmissione passa sempre.
+    const bool acts = name == QLatin1String("decodium_comando") || name == QLatin1String("log_qso");
+    if (acts && m_decision && m_decision->isConfigured()) {
+        if (DecisionModel::isStopAction(name, args)) { runToolCall(name, args, done); return; }
+        const int turn = m_turn;
+        m_decision->authorize(m_userText, m_prevReply, DecisionModel::isTransmitAction(name, args),
+                              [this, turn, name, args, done](DecisionModel::Verdict v) {
+            if (turn != m_turn) return;   // nel frattempo l'utente ha interrotto: non agire
+            if (v == DecisionModel::Verdict::Allowed) runToolCall(name, args, done);
+            else if (v == DecisionModel::Verdict::Denied)
+                done(QStringLiteral("Non eseguito: l'utente non ha ordinato questa azione. Rispondi alla sua richiesta "
+                                    "e, se serve, chiedigli conferma con una domanda."));
+            else done(QStringLiteral("Non eseguito: il controllo di sicurezza non è disponibile. Dillo all'utente."));
+        });
+        return;
+    }
+
+    // Col cervello locale il modello vede tutti gli strumenti, ma quelli che AGISCONO
+    // restano eseguibili solo se la frase dell'utente li avrebbe attivati (come prima).
+    bool offered = true;
+    if (m_local && (acts || name == QLatin1String("create_file"))) {
+        offered = false;
+        for (const QJsonValue& v : m_turnTools)
+            if (v.toObject().value("function").toObject().value("name").toString() == name)
+                offered = true;
+    }
+    if (!offered)
+        done(QStringLiteral("Non eseguito: l'utente non ha chiesto questa azione. Chiedigli di dirla esplicitamente."));
+    else
+        runToolCall(name, args, done);
+}
+
+void OllamaClient::runToolCall(const QString& name, const QJsonObject& args,
+                               std::function<void(QString)> done) {
     if (name == QLatin1String("web_search"))
         runWebSearch(args, done);          // asincrono (rete)
     else if (name == QLatin1String("propagazione"))

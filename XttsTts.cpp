@@ -161,6 +161,16 @@ void XttsTts::say(const QString& text) {
     });
 }
 
+void XttsTts::prefetch(const QString& text, const QString& lang) {
+    if (!m_ready || text.trimmed().isEmpty()) return;
+    QJsonObject payload{{"text", text}, {"prefetch", true}};
+    if (!lang.isEmpty()) payload["lang"] = lang;
+    QNetworkRequest req{ QUrl(m_host + QStringLiteral("/tts")) };
+    req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+    QNetworkReply* r = m_net->post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    connect(r, &QNetworkReply::finished, r, &QObject::deleteLater);
+}
+
 void XttsTts::startPlayback(const QString& wav) {
     m_player->setSource(QUrl::fromLocalFile(wav));
     m_player->play();

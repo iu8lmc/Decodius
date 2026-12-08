@@ -74,6 +74,8 @@ Source: "{#Build}\pyedge\*"; DestDir: "{app}\pyedge"; Flags: ignoreversion recur
 ; Attivabile dal task post-install opzionale o dall'icona "Attiva voce (STT)".
 Source: "{#Build}\setup_stt.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Build}\whisper_server.py"; DestDir: "{app}"; Flags: ignoreversion
+; AI locali facoltative (voce Lorenzo, modello di decisione): le scarica setup_ai.ps1
+Source: "setup_ai.ps1"; DestDir: "{app}"; Flags: ignoreversion
 ; --- STT alternativo VOXTRAL (Mistral, GPU): OPZIONALE, ~13 GB scaricati a richiesta
 ; da setup_voxtral.ps1 (PyTorch + modello in {app}\voxtral). Piu' accurato, richiede GPU NVIDIA. ---
 Source: "{#Build}\setup_voxtral.ps1"; DestDir: "{app}"; Flags: ignoreversion

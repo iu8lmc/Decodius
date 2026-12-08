@@ -31,6 +31,7 @@ public:
     void stopServer();               // spegne il server (libera VRAM); start() lo riavvia
     void say(const QString& text);   // sintetizza e riproduce un blocco
     void stop();                     // interrompe richiesta e riproduzione correnti
+    void prefetch(const QString& text, const QString& lang);  // genera in anticipo (solo ponte ZONOS)
     void setVoice(const QString& v) { m_voice = v; }  // alias/nome voce edge (vuoto = default)
     void setLang(const QString& l)  { m_lang = l; }   // lingua per la voce (vuoto = default it)
 
